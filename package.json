@@ -41,13 +41,16 @@
     "build": "tsc -p tsconfig.json",
     "test": "npm run build && node --test test/*.test.mjs",
     "test:pack": "npm run build && node test/pack-smoke.mjs",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "format": "oxfmt --write .",
+    "format:check": "oxfmt --check ."
   },
   "devDependencies": {
     "@cloakui/block-renderer": "workspace:*",
     "@types/node": "^18.19.130",
     "tailwind-merge": "^2.6.0",
-    "typescript": "7.0.2"
+    "typescript": "7.0.2",
+    "oxfmt": "0.71.0"
   },
   "peerDependencies": {
     "@cloakui/block-renderer": ">=0.4.0",
