@@ -73,10 +73,37 @@ export function mergeStyleInputs(...inputs) {
     }
     return result;
 }
+const LAYER_NAME = /^[a-zA-Z][a-zA-Z0-9_-]*(?:\.[a-zA-Z][a-zA-Z0-9_-]*)*$/;
+function equalStyleValues(a, b) {
+    if (a === b)
+        return true;
+    if (a === null ||
+        b === null ||
+        typeof a !== "object" ||
+        typeof b !== "object")
+        return false;
+    if (Array.isArray(a) || Array.isArray(b)) {
+        return (Array.isArray(a) &&
+            Array.isArray(b) &&
+            a.length === b.length &&
+            a.every((item, idx) => equalStyleValues(item, b[idx])));
+    }
+    const left = Object.entries(a).filter(([, v]) => v !== undefined);
+    const right = Object.entries(b).filter(([, v]) => v !== undefined);
+    if (left.length !== right.length)
+        return false;
+    const rightMap = new Map(right);
+    return left.every(([k, v]) => rightMap.has(k) && equalStyleValues(v, rightMap.get(k)));
+}
 export function createBlockStyleEngine(options = {}) {
     const prefix = options.prefix ?? "cms";
     if (!/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(prefix) || prefix.includes("--") || prefix.endsWith("-"))
         throw new Error(`Invalid block style prefix: ${prefix}`);
+    if (options.layer !== undefined && !LAYER_NAME.test(options.layer))
+        throw new Error(`Invalid CSS layer name: ${options.layer}`);
+    const safeUrlOptions = {
+        allowExternalUrls: options.allowExternalUrls ?? true,
+    };
     const breakpoints = options.breakpoints ?? defaultBreakpoints;
     const modules = options.modules ?? [];
     const moduleNames = new Set();
@@ -146,7 +173,7 @@ export function createBlockStyleEngine(options = {}) {
             const definition = properties[property];
             const text = String(value).trim();
             if (!catalog &&
-                (!isSafeStyleValue(text) ||
+                (!isSafeStyleValue(text, safeUrlOptions) ||
                     (definition.validate && !definition.validate(text)))) {
                 diagnose(property, "invalid-value", value);
                 return;
@@ -181,9 +208,12 @@ export function createBlockStyleEngine(options = {}) {
             output.classes.push(token);
             output.classProperties[token] = property;
             output.variables[variable] = text;
-            output.rules[key] = breakpoint?.query
+            const mediaRule = breakpoint?.query
                 ? `@media ${breakpoint.query}{${rule}}`
                 : rule;
+            output.rules[key] = options.layer
+                ? `@layer ${options.layer}{${mediaRule}}`
+                : mediaRule;
         };
         const emitBreakpoints = (property, values, state) => {
             for (const name of Object.keys(values ?? {}))
@@ -215,77 +245,78 @@ export function createBlockStyleEngine(options = {}) {
         }
         return output;
     };
+    const render = (input, context) => {
+        const selected = modules.filter((module) => !module.matches || module.matches(context));
+        let resolved = mergeStyleInputs(options.defaults, ...selected.map((module) => typeof module.defaults === "function"
+            ? module.defaults(context)
+            : module.defaults), input);
+        for (const module of selected)
+            if (module.resolve)
+                resolved = module.resolve(resolved, context);
+        const values = options.resolve
+            ? options.resolve(resolved, context)
+            : resolved;
+        const cssDefaults = typeof options.cssDefaults === "function"
+            ? options.cssDefaults(context)
+            : options.cssDefaults;
+        const combined = { ...values };
+        // Only combine identical complete value objects. This retains breakpoint,
+        // state, and validation semantics without inferring CSS equivalence.
+        for (const [name, sides] of Object.entries(spacingPropertyGroups)) {
+            if (combined[name] != null ||
+                sides.some((side) => combined[side] == null))
+                continue;
+            if (Object.keys(spacingPropertyGroups).some((other) => other !== name &&
+                combined[other] != null &&
+                spacingPropertyGroups[other].some((side) => sides.includes(side))))
+                continue;
+            const target = properties[name];
+            if (target !== defaultStyleProperties[name] ||
+                sides.some((side) => properties[side] !== defaultStyleProperties[side] ||
+                    properties[side].selector ||
+                    properties[side].validate))
+                continue;
+            if (sides.some((side) => Object.prototype.hasOwnProperty.call(cssDefaults ?? {}, side)))
+                continue;
+            if (options.canCombine && !options.canCombine(sides, context))
+                continue;
+            const first = combined[sides[0]];
+            if (!sides.every((side) => equalStyleValues(combined[side], first)))
+                continue;
+            // Leave invalid values and unknown breakpoints/states untouched so
+            // diagnostics retain the original property names.
+            const safe = (value) => {
+                if (typeof value === "string" || typeof value === "number")
+                    return isSafeStyleValue(String(value).trim(), safeUrlOptions);
+                if (!value || typeof value !== "object" || Array.isArray(value))
+                    return false;
+                return Object.entries(value).every(([key, child]) => {
+                    if (key === "base")
+                        return child === undefined || safe(child);
+                    if (key === "breakpoints")
+                        return (!!child &&
+                            typeof child === "object" &&
+                            !Array.isArray(child) &&
+                            Object.entries(child).every(([bp, item]) => seen.has(bp) && safe(item)));
+                    if (key === "states")
+                        return (!!child &&
+                            typeof child === "object" &&
+                            !Array.isArray(child) &&
+                            Object.entries(child).every(([state, item]) => STATES.includes(state) && safe(item)));
+                    return false;
+                });
+            };
+            if (!safe(first))
+                continue;
+            for (const side of sides)
+                delete combined[side];
+            combined[name] = first;
+        }
+        return buildOutput(combined, false, cssDefaults);
+    };
     return {
-        render(input, context) {
-            const selected = modules.filter((module) => !module.matches || module.matches(context));
-            let resolved = mergeStyleInputs(options.defaults, ...selected.map((module) => typeof module.defaults === "function"
-                ? module.defaults(context)
-                : module.defaults), input);
-            for (const module of selected)
-                if (module.resolve)
-                    resolved = module.resolve(resolved, context);
-            const values = options.resolve
-                ? options.resolve(resolved, context)
-                : resolved;
-            const cssDefaults = typeof options.cssDefaults === "function"
-                ? options.cssDefaults(context)
-                : options.cssDefaults;
-            const combined = { ...values };
-            // Only combine identical complete value objects. This retains breakpoint,
-            // state, and validation semantics without inferring CSS equivalence.
-            for (const [name, sides] of Object.entries(spacingPropertyGroups)) {
-                if (combined[name] != null ||
-                    sides.some((side) => combined[side] == null))
-                    continue;
-                if (Object.keys(spacingPropertyGroups).some((other) => other !== name &&
-                    combined[other] != null &&
-                    spacingPropertyGroups[other].some((side) => sides.includes(side))))
-                    continue;
-                const target = properties[name];
-                if (target !== defaultStyleProperties[name] ||
-                    sides.some((side) => properties[side] !== defaultStyleProperties[side] ||
-                        properties[side].selector ||
-                        properties[side].validate))
-                    continue;
-                if (sides.some((side) => Object.prototype.hasOwnProperty.call(cssDefaults ?? {}, side)))
-                    continue;
-                if (options.canCombine && !options.canCombine(sides, context))
-                    continue;
-                const first = combined[sides[0]];
-                const serialized = JSON.stringify(first);
-                if (!sides.every((side) => JSON.stringify(combined[side]) === serialized))
-                    continue;
-                // Leave invalid values and unknown breakpoints/states untouched so
-                // diagnostics retain the original property names.
-                const safe = (value) => {
-                    if (typeof value === "string" || typeof value === "number")
-                        return isSafeStyleValue(String(value).trim());
-                    if (!value || typeof value !== "object" || Array.isArray(value))
-                        return false;
-                    return Object.entries(value).every(([key, child]) => {
-                        if (key === "base")
-                            return child === undefined || safe(child);
-                        if (key === "breakpoints")
-                            return (!!child &&
-                                typeof child === "object" &&
-                                !Array.isArray(child) &&
-                                Object.entries(child).every(([bp, item]) => seen.has(bp) && safe(item)));
-                        if (key === "states")
-                            return (!!child &&
-                                typeof child === "object" &&
-                                !Array.isArray(child) &&
-                                Object.entries(child).every(([state, item]) => STATES.includes(state) && safe(item)));
-                        return false;
-                    });
-                };
-                if (!safe(first))
-                    continue;
-                for (const side of sides)
-                    delete combined[side];
-                combined[name] = first;
-            }
-            return buildOutput(combined, false, cssDefaults);
-        },
+        render,
+        resolve: render,
         /** Static, value-free capability rules for stylesheet build tools. */
         catalog() {
             const breakpointValues = Object.fromEntries(breakpoints.map(({ name }) => [name, "0"]));
@@ -301,6 +332,7 @@ export function createBlockStyleEngine(options = {}) {
         },
     };
 }
+export const createStyleEngine = createBlockStyleEngine;
 /** Combine outputs from every rendered block, deduplicating capability rules. */
 export function compileBlockStyleRules(outputs) {
     const rules = Object.create(null);
@@ -314,4 +346,18 @@ export function compileBlockStyleRules(outputs) {
         .sort()
         .map((key) => rules[key])
         .join("");
+}
+export const compileStyleRules = compileBlockStyleRules;
+/** Collect one view's resolved styles. The caller decides where to attach or publish the CSS. */
+export function createStyleCollector(resolve) {
+    const outputs = [];
+    return {
+        forNode(node) {
+            const output = resolve(node);
+            outputs.push(output);
+            return output;
+        },
+        stylesheet: () => compileBlockStyleRules(outputs),
+        diagnostics: () => outputs.flatMap((output) => output.diagnostics),
+    };
 }

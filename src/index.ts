@@ -96,6 +96,38 @@ export function mergeStyleInputs<K extends string>(
   return result;
 }
 
+const LAYER_NAME = /^[a-zA-Z][a-zA-Z0-9_-]*(?:\.[a-zA-Z][a-zA-Z0-9_-]*)*$/;
+
+function equalStyleValues(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (
+    a === null ||
+    b === null ||
+    typeof a !== "object" ||
+    typeof b !== "object"
+  )
+    return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return (
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((item, idx) => equalStyleValues(item, b[idx]))
+    );
+  }
+  const left = Object.entries(a as Record<string, unknown>).filter(
+    ([, v]) => v !== undefined,
+  );
+  const right = Object.entries(b as Record<string, unknown>).filter(
+    ([, v]) => v !== undefined,
+  );
+  if (left.length !== right.length) return false;
+  const rightMap = new Map(right);
+  return left.every(
+    ([k, v]) => rightMap.has(k) && equalStyleValues(v, rightMap.get(k)),
+  );
+}
+
 export function createBlockStyleEngine<K extends string = StandardBreakpoint>(
   options: {
     breakpoints?: readonly Breakpoint<K>[];
@@ -111,6 +143,10 @@ export function createBlockStyleEngine<K extends string = StandardBreakpoint>(
       | ((context: unknown) => Record<string, StyleScalar>);
     /** Use class specificity when integrating with existing unlayered utilities. */
     specificity?: "low" | "class" | "strong";
+    /** Wrap emitted rules in a CSS @layer (recommended with Tailwind CSS v4). */
+    layer?: string;
+    /** Disallow external http(s) url() references in style values when set to false. */
+    allowExternalUrls?: boolean;
     /** Disallow combining properties that belong to different component slots. */
     canCombine?: (properties: readonly string[], context: unknown) => boolean;
   } = {},
@@ -118,6 +154,11 @@ export function createBlockStyleEngine<K extends string = StandardBreakpoint>(
   const prefix = options.prefix ?? "cms";
   if (!/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(prefix) || prefix.includes("--") || prefix.endsWith("-"))
     throw new Error(`Invalid block style prefix: ${prefix}`);
+  if (options.layer !== undefined && !LAYER_NAME.test(options.layer))
+    throw new Error(`Invalid CSS layer name: ${options.layer}`);
+  const safeUrlOptions = {
+    allowExternalUrls: options.allowExternalUrls ?? true,
+  };
   const breakpoints =
     options.breakpoints ?? (defaultBreakpoints as unknown as Breakpoint<K>[]);
   const modules = options.modules ?? [];
@@ -217,7 +258,7 @@ export function createBlockStyleEngine<K extends string = StandardBreakpoint>(
       const text = String(value).trim();
       if (
         !catalog &&
-        (!isSafeStyleValue(text) ||
+        (!isSafeStyleValue(text, safeUrlOptions) ||
           (definition.validate && !definition.validate(text)))
       ) {
         diagnose(property, "invalid-value", value);
@@ -257,9 +298,12 @@ export function createBlockStyleEngine<K extends string = StandardBreakpoint>(
       output.classes.push(token);
       output.classProperties[token] = property;
       output.variables[variable] = text;
-      output.rules[key] = breakpoint?.query
+      const mediaRule = breakpoint?.query
         ? `@media ${breakpoint.query}{${rule}}`
         : rule;
+      output.rules[key] = options.layer
+        ? `@layer ${options.layer}{${mediaRule}}`
+        : mediaRule;
     };
     const emitBreakpoints = (
       property: string,
@@ -296,11 +340,10 @@ export function createBlockStyleEngine<K extends string = StandardBreakpoint>(
     return output;
   };
 
-  return {
-    render(input: StyleInput<K>, context?: unknown): StyleOutput {
-      const selected = modules.filter(
-        (module) => !module.matches || module.matches(context),
-      );
+  const render = (input: StyleInput<K>, context?: unknown): StyleOutput => {
+    const selected = modules.filter(
+      (module) => !module.matches || module.matches(context),
+    );
       let resolved = mergeStyleInputs(
         options.defaults,
         ...selected.map((module) =>
@@ -356,16 +399,13 @@ export function createBlockStyleEngine<K extends string = StandardBreakpoint>(
           continue;
         if (options.canCombine && !options.canCombine(sides, context)) continue;
         const first = combined[sides[0]];
-        const serialized = JSON.stringify(first);
-        if (
-          !sides.every((side) => JSON.stringify(combined[side]) === serialized)
-        )
+        if (!sides.every((side) => equalStyleValues(combined[side], first)))
           continue;
         // Leave invalid values and unknown breakpoints/states untouched so
         // diagnostics retain the original property names.
         const safe = (value: unknown): boolean => {
           if (typeof value === "string" || typeof value === "number")
-            return isSafeStyleValue(String(value).trim());
+            return isSafeStyleValue(String(value).trim(), safeUrlOptions);
           if (!value || typeof value !== "object" || Array.isArray(value))
             return false;
           return Object.entries(value).every(([key, child]) => {
@@ -397,7 +437,10 @@ export function createBlockStyleEngine<K extends string = StandardBreakpoint>(
         combined[name] = first;
       }
       return buildOutput(combined, false, cssDefaults);
-    },
+  };
+  return {
+    render,
+    resolve: render,
     /** Static, value-free capability rules for stylesheet build tools. */
     catalog(): StyleOutput {
       const breakpointValues = Object.fromEntries(
@@ -420,6 +463,8 @@ export function createBlockStyleEngine<K extends string = StandardBreakpoint>(
   };
 }
 
+export const createStyleEngine = createBlockStyleEngine;
+
 /** Combine outputs from every rendered block, deduplicating capability rules. */
 export function compileBlockStyleRules(
   outputs: readonly Pick<StyleOutput, "rules">[],
@@ -435,4 +480,22 @@ export function compileBlockStyleRules(
     .sort()
     .map((key) => rules[key])
     .join("");
+}
+
+export const compileStyleRules = compileBlockStyleRules;
+
+/** Collect one view's resolved styles. The caller decides where to attach or publish the CSS. */
+export function createStyleCollector<Node, Output extends StyleOutput<string>>(
+  resolve: (node: Node) => Output,
+) {
+  const outputs: Output[] = [];
+  return {
+    forNode(node: Node): Output {
+      const output = resolve(node);
+      outputs.push(output);
+      return output;
+    },
+    stylesheet: () => compileBlockStyleRules(outputs),
+    diagnostics: () => outputs.flatMap((output) => output.diagnostics),
+  };
 }

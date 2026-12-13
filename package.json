@@ -54,7 +54,7 @@
   },
   "peerDependencies": {
     "@cloakui/block-renderer": ">=0.4.0",
-    "tailwind-merge": ">=2.6.0 <3"
+    "tailwind-merge": ">=2.6.0 <4"
   },
   "peerDependenciesMeta": {
     "@cloakui/block-renderer": {
