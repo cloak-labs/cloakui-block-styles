@@ -96,12 +96,16 @@ defaultStyleProperties["link-active-color"] = {
 for (const [name, sides] of Object.entries(spacingPropertyGroups))
     defaultStyleProperties[name] = { css: sides };
 /** Reject stylesheet-breaking data even for explicitly added properties. */
-export function isSafeStyleValue(value) {
+export function isSafeStyleValue(value, options) {
     if (!value.length ||
         value.length > 2048 ||
         /[;{}<>\\\x00-\x1f\x7f]/.test(value) ||
         /(?:expression\s*\(|@import)/i.test(value))
         return false;
-    const withoutUrls = value.replace(/url\(\s*(["']?)(https?:\/\/[^\s"'()]+|\/(?!\/)[^\s"'()]*)\1\s*\)/gi, "");
+    const allowExternal = options?.allowExternalUrls ?? true;
+    const pattern = allowExternal
+        ? /url\(\s*(["']?)(https?:\/\/[^\s"'()]+|\/(?!\/)[^\s"'()]*)\1\s*\)/gi
+        : /url\(\s*(["']?)(\/(?!\/)[^\s"'()]*)\1\s*\)/gi;
+    const withoutUrls = value.replace(pattern, "");
     return !/url\s*\(/i.test(withoutUrls);
 }

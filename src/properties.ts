@@ -108,7 +108,10 @@ for (const [name, sides] of Object.entries(spacingPropertyGroups))
   defaultStyleProperties[name] = { css: sides };
 
 /** Reject stylesheet-breaking data even for explicitly added properties. */
-export function isSafeStyleValue(value: string): boolean {
+export function isSafeStyleValue(
+  value: string,
+  options?: { allowExternalUrls?: boolean },
+): boolean {
   if (
     !value.length ||
     value.length > 2048 ||
@@ -116,9 +119,10 @@ export function isSafeStyleValue(value: string): boolean {
     /(?:expression\s*\(|@import)/i.test(value)
   )
     return false;
-  const withoutUrls = value.replace(
-    /url\(\s*(["']?)(https?:\/\/[^\s"'()]+|\/(?!\/)[^\s"'()]*)\1\s*\)/gi,
-    "",
-  );
+  const allowExternal = options?.allowExternalUrls ?? true;
+  const pattern = allowExternal
+    ? /url\(\s*(["']?)(https?:\/\/[^\s"'()]+|\/(?!\/)[^\s"'()]*)\1\s*\)/gi
+    : /url\(\s*(["']?)(\/(?!\/)[^\s"'()]*)\1\s*\)/gi;
+  const withoutUrls = value.replace(pattern, "");
   return !/url\s*\(/i.test(withoutUrls);
 }
